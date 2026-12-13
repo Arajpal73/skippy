@@ -128,12 +128,19 @@ def verify_directory(root, resolve_rocm):
         if image.arch != platform["arch"] or (platform["os"] == "windows" and image.kind != "pe"):
             raise ValueError(f"runtime architecture mismatch: {name}")
         external_rocm = False
+        external_metalium = False
         for imported in image.imports:
             if host_owned(imported, image.kind):
                 continue
             if (platform["os"] == "linux" and runtime["backend"]["kind"] == "rocm"
                     and rocm_host_library(imported, image.kind)):
                 external_rocm = True
+                continue
+            if (platform["os"] == "linux" and runtime["backend"]["kind"] == "metalium"
+                    and basename(imported).lower() not in names):
+                # tt-metal has no redistributable packaging; a metalium runtime loads its
+                # libraries from the tt-metal build on its runpath, checked with ldd below.
+                external_metalium = True
                 continue
             if basename(imported).lower() not in names:
                 raise ValueError(f"unpackaged native dependency: {name} -> {imported}")
@@ -143,6 +150,10 @@ def verify_directory(root, resolve_rocm):
             resolved = command(["ldd", str(root / name)], overrides={"LC_ALL": "C"}, capture_stdout=True)
             if "=> not found" in resolved:
                 raise ValueError(f"ROCm dependencies for {name} do not resolve:\n{resolved}")
+        if external_metalium:
+            resolved = command(["ldd", str(root / name)], overrides={"LC_ALL": "C"}, capture_stdout=True)
+            if "=> not found" in resolved:
+                raise ValueError(f"tt-metal dependencies for {name} do not resolve:\n{resolved}")
     print(f'verified runtime {runtime["id"]}')
 
 

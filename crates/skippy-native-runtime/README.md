@@ -19,6 +19,8 @@ matrix:
 - `cuda` with a CUDA toolkit major such as 12 or 13
 - `rocm` with optional GFX targets
 - `vulkan`
+- `metalium` for Tenstorrent cards, built from source against a local tt-metal
+  (`TT_METAL_HOME`); no release artifact is published for it
 
 Selection is a hard match on four things, and failing any one of them is a
 rejection rather than a lower rank: `release_version`, `skippy_abi`, platform
@@ -240,6 +242,7 @@ Selection strings accepted by `RuntimeSelection::parse`:
 - `cuda13`
 - `rocm`
 - `vulkan`
+- `metalium` (or `tenstorrent`)
 - `exact:<runtime-id>`
 
 Compatibility checks:

@@ -41,7 +41,8 @@ shared libraries selected by `skippy runtime install`.
 
 Options:
   --build             Build patched llama.cpp shared libraries before packaging.
-  --backend NAME      cpu, metal, cuda, rocm, hip, vulkan, or cuda-blackwell.
+  --backend NAME      cpu, metal, cuda, rocm, hip, vulkan, cuda-blackwell, or metalium
+                      (Tenstorrent; needs TT_METAL_HOME, see below).
   --target TRIPLE     Runtime target triple. Defaults to the host target.
   --out DIR           Output directory. Defaults to dist/native-runtimes.
   --keep-runpath      Linux: prepend $ORIGIN to existing runpaths, don't replace them.
@@ -64,6 +65,7 @@ Environment:
   SKIPPY_CUDA_LICENSE_FILE (optional CUDA EULA/copyright file override)
   SKIPPY_ROCM_LICENSE_FILE (optional combined AMD/HIP component license override)
   SKIPPY_LLAMA_PIN_SHA
+  TT_METAL_HOME (metalium: built tt-metal checkout, kept on the runtime's runpath)
   SKIPPY_NATIVE_RUNTIME_RANK (manifest rank, default 0; among compatible
                       runtimes the highest rank wins)
 EOF
@@ -117,12 +119,28 @@ case "$CREATE_ARCHIVE" in
 esac
 
 case "$BACKEND" in
-    cpu|metal|cuda|cuda-blackwell|rocm|hip|vulkan) ;;
+    cpu|metal|cuda|cuda-blackwell|rocm|hip|vulkan|metalium) ;;
     *)
         echo "unsupported native runtime backend: $BACKEND" >&2
         exit 1
         ;;
 esac
+
+if [[ "$BACKEND" == "metalium" && -z "${TT_METAL_HOME:-}" ]]; then
+    echo "--backend metalium needs TT_METAL_HOME set to a built tt-metal checkout" >&2
+    exit 1
+fi
+
+# tt-metal has no system packaging, so a metalium runtime loads tt-metal's shared libraries from
+# the tt-metal tree it was built against. Keep those directories on the bundle's runpath.
+metalium_runtime_lib_dirs() {
+    local dir
+    for dir in "$TT_METAL_HOME/build/lib" "$TT_METAL_HOME/build/ttnn" "$TT_METAL_HOME/build/tt_metal"; do
+        if [[ -d "$dir" ]]; then
+            printf '%s\n' "$dir"
+        fi
+    done
+}
 
 if [[ -n "$ID_SUFFIX" && ! "$ID_SUFFIX" =~ ^[a-z0-9]+(-[a-z0-9]+)*$ ]]; then
     echo "invalid --id-suffix '$ID_SUFFIX': use lowercase letters, digits and dashes" >&2
@@ -717,10 +735,15 @@ rewrite_linux_runtime_paths() {
         exit 1
     fi
 
-    local rel_path library
+    local rel_path library runpath="\$ORIGIN" dir
+    if [[ "$BACKEND" == "metalium" ]]; then
+        while IFS= read -r dir; do
+            runpath+=":$dir"
+        done < <(metalium_runtime_lib_dirs)
+    fi
     for rel_path in "${linux_relocatable_library_paths[@]}"; do
         library="$stage_dir/$rel_path"
-        set_linux_runpath "\$ORIGIN" "$library"
+        set_linux_runpath "$runpath" "$library"
     done
 }
 

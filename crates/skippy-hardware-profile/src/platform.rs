@@ -202,4 +202,40 @@ pub(crate) fn insert_label_flavors(flavors: &mut BTreeSet<NativeRuntimeBackendKi
     if label.contains("vulkan") {
         flavors.insert(NativeRuntimeBackendKind::Vulkan);
     }
+    if label.contains("tenstorrent") || label.contains("metalium") {
+        flavors.insert(NativeRuntimeBackendKind::Metalium);
+    }
+}
+
+/// PCI vendor ID of Tenstorrent (Grayskull, Wormhole, Blackhole).
+pub(crate) const TENSTORRENT_PCI_VENDOR_ID: &str = "0x1e52";
+
+/// Number of Tenstorrent accelerators on the PCI bus. Reads sysfs only, so it never opens (or
+/// waits on) a card another process such as a vLLM server is holding.
+pub(crate) fn tenstorrent_device_count() -> usize {
+    #[cfg(target_os = "linux")]
+    {
+        tenstorrent_device_count_in(std::path::Path::new("/sys/bus/pci/devices"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        0
+    }
+}
+
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub(crate) fn tenstorrent_device_count_in(pci_devices: &std::path::Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(pci_devices) else {
+        return 0;
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            std::fs::read_to_string(entry.path().join("vendor")).is_ok_and(|vendor| {
+                vendor
+                    .trim()
+                    .eq_ignore_ascii_case(TENSTORRENT_PCI_VENDOR_ID)
+            })
+        })
+        .count()
 }

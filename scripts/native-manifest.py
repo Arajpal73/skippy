@@ -95,6 +95,10 @@ def backend_metadata(backend, cuda_major, operating_system, root, files):
         vulkan = {}
         add_environment(vulkan, "min_api_version", "SKIPPY_VULKAN_MIN_API_VERSION")
         return {"kind": "vulkan", "vulkan": vulkan}
+    if backend == "metalium":
+        if operating_system != "linux":
+            raise ValueError("the metalium runtime is Linux-only")
+        return {"kind": "metalium"}
     raise ValueError(f"unsupported runtime backend: {backend}")
 
 

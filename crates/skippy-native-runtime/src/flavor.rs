@@ -8,6 +8,8 @@ pub enum NativeRuntimeBackendKind {
     Cuda,
     Rocm,
     Vulkan,
+    /// Tenstorrent (Wormhole/Blackhole) through tt-metal/TTNN.
+    Metalium,
     Other(String),
 }
 
@@ -68,6 +70,7 @@ impl NativeRuntimeBackendKind {
             Self::Cuda => "cuda",
             Self::Rocm => "rocm",
             Self::Vulkan => "vulkan",
+            Self::Metalium => "metalium",
             Self::Other(value) => value.as_str(),
         }
     }
@@ -77,6 +80,9 @@ impl NativeRuntimeBackendKind {
             Self::Cuda => 650,
             Self::Rocm => 600,
             Self::Metal => 600,
+            // Above Vulkan, which a Tenstorrent host may also have for its display GPU, and below
+            // CUDA/ROCm so a host with both keeps its established GPU runtime by default.
+            Self::Metalium => 500,
             Self::Vulkan => 350,
             Self::Cpu => 100,
             Self::Other(_) => 0,
@@ -181,6 +187,7 @@ impl FromStr for NativeRuntimeBackendKind {
             "cuda" | "cuda-blackwell" | "blackwell" => Self::Cuda,
             "rocm" | "hip" => Self::Rocm,
             "vulkan" => Self::Vulkan,
+            "metalium" | "tenstorrent" => Self::Metalium,
             _ => Self::Other(normalized),
         })
     }

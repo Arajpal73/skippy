@@ -74,10 +74,10 @@ if (( ${#REQUESTED_TARGETS[@]} > 0 )) && [[ "$BUILD_ONLY" != "1" ]]; then
 fi
 
 case "$LLAMA_BACKEND" in
-  cpu|cuda|rocm|hip|vulkan|metal) ;;
+  cpu|cuda|rocm|hip|vulkan|metal|metalium) ;;
   *)
     echo "unsupported LLAMA_STAGE_BACKEND: $LLAMA_BACKEND" >&2
-    echo "expected one of: cpu, cuda, rocm, hip, vulkan, metal" >&2
+    echo "expected one of: cpu, cuda, rocm, hip, vulkan, metal, metalium" >&2
     exit 1
     ;;
 esac
@@ -125,6 +125,12 @@ case "$LLAMA_STAGE_TARGET" in
     exit 1
     ;;
 esac
+
+if [[ "$LLAMA_BACKEND" == "metalium" && "$LLAMA_LINK_MODE" != "dynamic" ]]; then
+  # tt-metal ships only shared libraries, so the backend is packaged as a dynamic native runtime.
+  echo "the metalium backend is built as a native runtime: use scripts/package-native-runtime.sh --build --backend metalium" >&2
+  exit 1
+fi
 
 sanitize_build_component() {
   printf '%s' "$1" | tr ';, /:' '_____' | tr -cd 'A-Za-z0-9_.-'
@@ -462,6 +468,19 @@ case "$LLAMA_BACKEND" in
     ;;
   metal)
     CMAKE_ARGS+=(-DGGML_METAL=ON)
+    ;;
+  metalium)
+    # Tenstorrent (Wormhole/Blackhole) through tt-metal/TTNN. TT_METAL_HOME must be a tt-metal
+    # checkout built and installed into its own build/ directory (cmake -DCMAKE_INSTALL_PREFIX=build).
+    if [[ -z "${TT_METAL_HOME:-}" ]]; then
+      echo "the metalium backend needs TT_METAL_HOME set to a built tt-metal checkout" >&2
+      exit 1
+    fi
+    if [[ ! -e "$TT_METAL_HOME/build/ttnn/_ttnncpp.so" && ! -e "$TT_METAL_HOME/build/lib/_ttnncpp.so" ]]; then
+      echo "TT_METAL_HOME=$TT_METAL_HOME has no built TTNN (build/ttnn/_ttnncpp.so); build and install tt-metal first" >&2
+      exit 1
+    fi
+    CMAKE_ARGS+=(-DGGML_METALIUM=ON)
     ;;
 esac
 

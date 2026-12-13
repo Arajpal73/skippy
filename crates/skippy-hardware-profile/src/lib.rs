@@ -27,12 +27,18 @@ pub fn host_runtime_profile() -> HostRuntimeProfile {
         arch: std::env::consts::ARCH.to_string(),
         target_triple: option_env!("TARGET").map(str::to_string),
         glibc_version: detect_glibc_version(),
-        available_flavors: detected_native_runtime_flavors(
-            &gpus,
-            cuda.as_ref(),
-            rocm.as_ref(),
-            vulkan.as_ref(),
-        ),
+        available_flavors: {
+            let mut flavors = detected_native_runtime_flavors(
+                &gpus,
+                cuda.as_ref(),
+                rocm.as_ref(),
+                vulkan.as_ref(),
+            );
+            if tenstorrent_device_count() > 0 {
+                flavors.insert(NativeRuntimeBackendKind::Metalium);
+            }
+            flavors
+        },
         gpus,
         cuda,
         rocm,
@@ -134,6 +140,45 @@ mod tests {
     use std::collections::BTreeMap;
     use std::fs;
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn tenstorrent_devices_are_counted_by_pci_vendor() {
+        let root = std::env::temp_dir().join(format!(
+            "skippy-tt-pci-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        for (slot, vendor) in [
+            ("0000:06:00.0", "0x1e52\n"), // Tenstorrent Blackhole p150a
+            ("0000:01:00.0", "0x10de\n"), // NVIDIA
+            ("0000:07:00.0", "0x1E52\n"), // second Tenstorrent card, upper-case sysfs
+        ] {
+            fs::create_dir_all(root.join(slot)).unwrap();
+            fs::write(root.join(slot).join("vendor"), vendor).unwrap();
+        }
+        fs::create_dir_all(root.join("0000:08:00.0")).unwrap(); // no vendor file
+
+        assert_eq!(tenstorrent_device_count_in(&root), 2);
+        assert_eq!(tenstorrent_device_count_in(&root.join("missing")), 0);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn tenstorrent_labels_map_to_the_metalium_runtime() {
+        let mut flavors = BTreeSet::new();
+        insert_label_flavors(&mut flavors, "Tenstorrent BLACKHOLE [grid: 13x10, id: 0]");
+        assert!(flavors.contains(&NativeRuntimeBackendKind::Metalium));
+        assert_eq!(
+            "tenstorrent".parse::<NativeRuntimeBackendKind>().unwrap(),
+            NativeRuntimeBackendKind::Metalium
+        );
+        assert_eq!(NativeRuntimeBackendKind::Metalium.as_str(), "metalium");
+        assert!(
+            NativeRuntimeBackendKind::Metalium.default_rank()
+                > NativeRuntimeBackendKind::Cpu.default_rank()
+        );
+    }
 
     fn write_minimal_elf(path: &Path, class: u8, machine: u16) {
         let mut bytes = vec![0; 20];
