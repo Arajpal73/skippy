@@ -1,0 +1,98 @@
+From 4c8171bc1194df080e1bfa9c30769703296cdbc5 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 27 Nov 2026 01:13:59 -0500
+Subject: [PATCH 107/109] ggml-metalium: run RMS/layer norm on rows wider than
+ 4096
+
+RMS_NORM and NORM were refused for rows wider than 4096, because TTNN's
+fused norm keeps a whole row per core in L1. Any model with a larger
+hidden size (Qwen3-14B: 5120) sent every per-layer norm to the CPU: 160
+extra graph splits and a device round trip per norm.
+
+Rows up to 4096 keep the fused kernel. Wider rows are composed from
+row reductions on the device, which have no width limit:
+rms: x * rsqrt(mean(x^2) + eps), layer: the same on x - mean(x). The
+fused norm + affine lowering is skipped for those widths.
+
+Qwen3-14B Q8_0 on a Blackhole p150a now runs in 2 graph splits.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01FJMsBjSBy38mrkjbAJh3pi
+---
+ ggml/src/ggml-metalium/compiler.cpp      |  4 ++--
+ ggml/src/ggml-metalium/ggml-metalium.cpp | 30 ++++++++++++++++++++----
+ 2 files changed, 27 insertions(+), 7 deletions(-)
+
+diff --git a/ggml/src/ggml-metalium/compiler.cpp b/ggml/src/ggml-metalium/compiler.cpp
+index d3c2202055e3fd8caf34f6968af40ff2b8319eb2..6ccf99d981394f890e6701e6d39a2080632cd520 100644
+--- a/ggml/src/ggml-metalium/compiler.cpp
++++ b/ggml/src/ggml-metalium/compiler.cpp
+@@ -1237,7 +1237,7 @@ bool NormAffineLowering::shape(const NormAffineLowering::Site & site) {
+     if (nrm == nullptr || x == nullptr || weight == nullptr || bias == nullptr) {
+         return false;
+     }
+-    if (x->ne[0] == 1) {
++    if (x->ne[0] == 1 || nrm->ne[0] > 4096) {  // wide rows use the composed norm (see can_norm)
+         return false;
+     }
+     const int64_t n = nrm->ne[0];
+@@ -1291,7 +1291,7 @@ bool TtprmNormAffineLowering::shape(const TtprmNormAffineLowering::Site & site)
+     if (nrm == nullptr || x == nullptr || weight == nullptr || bias == nullptr) {
+         return false;
+     }
+-    if (nrm->op != GGML_OP_NORM || x->ne[0] == 1 || x->ne[0] != nrm->ne[0]) {
++    if (nrm->op != GGML_OP_NORM || x->ne[0] == 1 || x->ne[0] != nrm->ne[0] || nrm->ne[0] > 4096) {
+         return false;
+     }
+     const int64_t n = nrm->ne[0];
+diff --git a/ggml/src/ggml-metalium/ggml-metalium.cpp b/ggml/src/ggml-metalium/ggml-metalium.cpp
+index cef1b29c99141b24ca753e11177f7061c7e071f2..7266c1780654d2d1b7be5e99325382d4e253488a 100644
+--- a/ggml/src/ggml-metalium/ggml-metalium.cpp
++++ b/ggml/src/ggml-metalium/ggml-metalium.cpp
+@@ -2000,13 +2000,14 @@ static void ggml_backend_metalium_set_rows(ggml_backend_metalium_context * ctx,
+     }
+ }
+ 
++// TTNN's fused norm keeps a whole row per core in L1; past this width it runs out of room, so
++// wider rows (Qwen3-14B's 5120, 70B-class 8192) are composed from reductions instead.
++static constexpr int64_t GGML_METALIUM_FUSED_NORM_MAX_WIDTH = 4096;
++
+ static bool ggml_backend_metalium_can_norm(const struct ggml_tensor * dst, bool rms)
+ {
++    GGML_UNUSED(dst);
+     GGML_UNUSED(rms);
+-    // no hard checks but this seems to work well enough, else we run out of SRAM
+-    if(dst->ne[0] > 4096) {
+-        return false;
+-    }
+     return true;
+ }
+ 
+@@ -2030,7 +2031,26 @@ static void ggml_backend_metalium_norm(ggml_backend_metalium_context * ctx, stru
+     }
+ 
+     tt::tt_metal::Tensor res;
+-    if(rms) {
++    if(t->logical_shape()[-1] > GGML_METALIUM_FUSED_NORM_MAX_WIDTH) {
++        // Same maths from row reductions, which have no row-width limit:
++        //   rms:   x * rsqrt(mean(x^2) + eps)
++        //   layer: (x - mean(x)) * rsqrt(mean((x - mean(x))^2) + eps)
++        ttnn::WormholeComputeKernelConfig cfg{
++            .math_fidelity = tt::tt_metal::MathFidelity::HiFi4,
++            .math_approx_mode = false,
++            .fp32_dest_acc_en = true,
++            .packer_l1_acc = true
++        };
++        const float inv_n = 1.0f / (float)t->logical_shape()[-1];
++        tt::tt_metal::Tensor xc = *t;
++        if(!rms) {
++            auto mean = ttnn::multiply(ttnn::sum(*t, 3, /*keepdim=*/true, std::nullopt, cfg), inv_n);
++            xc = ttnn::subtract(*t, mean);
++        }
++        auto var = ttnn::multiply(ttnn::sum(ttnn::square(xc), 3, /*keepdim=*/true, std::nullopt, cfg), inv_n);
++        res = ttnn::multiply(xc, ttnn::rsqrt(ttnn::add(var, esp)));
++    }
++    else if(rms) {
+         res = ttnn::rms_norm(*t, esp);
+     }
+     else {

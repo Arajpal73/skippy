@@ -1,0 +1,63 @@
+From 6c57a37b0905d658c2ba8cf0426788db0477e65b Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 21 Nov 2026 00:24:47 -0500
+Subject: [PATCH 101/109] ggml-metalium: support partial get_tensor and
+ set_tensor
+
+llama_state_seq_get_data / set_data read and write ranges of KV cells.
+get_tensor asserted on a partial read, and set_tensor silently dropped a
+partial write. Read the whole tensor back and copy the range out (get),
+or read, patch on the host and upload again (set). Only state save and
+restore use this, never the decode path.
+
+Fixes llama-bench -d (which saves and restores the depth context).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01FJMsBjSBy38mrkjbAJh3pi
+---
+ ggml/src/ggml-metalium/ggml-metalium.cpp | 25 ++++++++++++++++++++++--
+ 1 file changed, 23 insertions(+), 2 deletions(-)
+
+diff --git a/ggml/src/ggml-metalium/ggml-metalium.cpp b/ggml/src/ggml-metalium/ggml-metalium.cpp
+index 47c10a81b4f87395e5ff93e5e0d870b85511aac2..e288c97efe914d8a6fb854db72176ad295671a4f 100644
+--- a/ggml/src/ggml-metalium/ggml-metalium.cpp
++++ b/ggml/src/ggml-metalium/ggml-metalium.cpp
+@@ -3045,6 +3045,20 @@ static void ggml_backend_metalium_buffer_set_tensor(ggml_backend_buffer_t buffer
+         ggml_backend_metalium_set_tensor_folded(bufctx, tensor, meta, data, offset, size);
+         return;
+     }
++
++    // Partial write (e.g. llama_state_seq_set_data restoring a range of KV cells): read the whole
++    // tensor back, patch the range on the host and upload it again. Slow, but only used for state
++    // restore, never on the decode path.
++    if(tensor->view_src == NULL && (offset != 0 || size != ggml_nbytes(tensor))) {
++        GGML_ASSERT(offset + size <= ggml_nbytes(tensor));
++        std::vector<uint8_t> full(ggml_nbytes(tensor), 0);
++        if(meta->tensor != nullptr) {
++            buffer->iface.get_tensor(buffer, tensor, full.data(), 0, full.size());
++        }
++        memcpy(full.data() + offset, data, size);
++        ggml_backend_metalium_buffer_set_tensor(buffer, tensor, full.data(), 0, full.size());
++        return;
++    }
+     GGML_ASSERT(offset == 0);
+ 
+     // Make sure we are not writing to a view tensor
+@@ -3190,8 +3204,15 @@ static void ggml_backend_metalium_buffer_get_tensor(ggml_backend_buffer_t buffer
+             return;
+         }
+     }
+-    GGML_ASSERT(size == ggml_nbytes(tensor));
+-    GGML_UNUSED(offset);
++    // Partial read (e.g. llama_state_seq_get_data saving a range of KV cells): read the whole tensor
++    // and copy the range out. Only used for state save, never on the decode path.
++    if(offset != 0 || size != ggml_nbytes(tensor)) {
++        GGML_ASSERT(offset + size <= ggml_nbytes(tensor));
++        std::vector<uint8_t> full(ggml_nbytes(tensor));
++        ggml_backend_metalium_buffer_get_tensor(buffer, tensor, full.data(), 0, full.size());
++        memcpy(data, full.data() + offset, size);
++        return;
++    }
+ 
+     // ggml_backend_metalium_buffer_context * ctx = (ggml_backend_metalium_buffer_context *)buffer->context;
+ 

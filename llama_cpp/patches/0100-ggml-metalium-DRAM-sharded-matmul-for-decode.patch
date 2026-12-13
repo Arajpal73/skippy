@@ -1,0 +1,487 @@
+From c6e22b06ffc11207b68dc5cb48bf2091e163bdda Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 20 Nov 2026 23:46:32 -0500
+Subject: [PATCH 100/109] ggml-metalium: DRAM-sharded matmul for decode
+
+At decode a matmul is a pure weight stream, and the interleaved weight
+layout gets about half of Blackhole's DRAM bandwidth because every core
+reads pages from every bank. For M <= 32 rows, run the GEMM with TTNN's
+DRAM-sharded program instead: a [K, N] copy of the weight is width-sharded
+across the DRAM banks (built once per weight on first decode use and
+cached on the extra), the activation is width-sharded into L1, and one
+reader core per bank streams its slice of N.
+
+The DRAM-sharded program has no transpose_b, hence the pre-transposed
+copy. Outputs wider than GGML_METALIUM_DRAM_SHARDED_MAX_N tiles per bank
+(default 24, e.g. lm_head) are split into N chunks so the readers' circular
+buffers fit in L1; GGML_METALIUM_DRAM_SHARDED_IN1_KB (default 768) bounds
+the in1 buffer and so in0_block_w. Covers plain MUL_MAT and the
+compiler's matmul+activation and matmul+bias lowerings.
+
+The copy doubles device memory for weights. A weight TTNN rejects falls
+back to the interleaved matmul with a one-line warning.
+
+GGML_METALIUM_DRAM_SHARDED_MATMUL: 0 off, 1 model weights (default),
+2 any leaf src0 (so test-backend-ops exercises it).
+
+Blackhole p150a, Qwen3-8B Q8_0, lofi, trace, FA:
+  tg128 19.2 -> 28.1 t/s
+  MUL_MAT q8_0 4096x14336 n=1: 260 -> 165 us
+test-backend-ops -o MUL_MAT: same 215/239 as before (failures are
+pre-existing batched/view cases the new path does not take).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01FJMsBjSBy38mrkjbAJh3pi
+---
+ ggml/src/ggml-metalium/CMakeLists.txt         |   1 +
+ ggml/src/ggml-metalium/compiler.cpp           |  11 +
+ ggml/src/ggml-metalium/decode_matmul.cpp      | 264 ++++++++++++++++++
+ ggml/src/ggml-metalium/decode_matmul.hpp      |  58 ++++
+ .../ggml-metalium/ggml-metalium-internal.hpp  |   7 +
+ ggml/src/ggml-metalium/ggml-metalium.cpp      |  10 +
+ 6 files changed, 351 insertions(+)
+ create mode 100644 ggml/src/ggml-metalium/decode_matmul.cpp
+ create mode 100644 ggml/src/ggml-metalium/decode_matmul.hpp
+
+diff --git a/ggml/src/ggml-metalium/CMakeLists.txt b/ggml/src/ggml-metalium/CMakeLists.txt
+index 62277ec6c2f105a0bca7c178266100d1ce805326..096ae30563813821b8ea4ec6df0fd16a09cd8915 100644
+--- a/ggml/src/ggml-metalium/CMakeLists.txt
++++ b/ggml/src/ggml-metalium/CMakeLists.txt
+@@ -14,6 +14,7 @@ ggml_add_backend_library(ggml-metalium
+     slice_write_folded.cpp
+     embedding.cpp
+     set_rows_tiled.cpp
++    decode_matmul.cpp
+ )
+ 
+ target_include_directories(ggml-metalium PRIVATE
+diff --git a/ggml/src/ggml-metalium/compiler.cpp b/ggml/src/ggml-metalium/compiler.cpp
+index 5a6069998b696ff8a2aff40e16f119f75a479197..e09ac24ac2833324dbbdd71a72326d802ee5c5a7 100644
+--- a/ggml/src/ggml-metalium/compiler.cpp
++++ b/ggml/src/ggml-metalium/compiler.cpp
+@@ -1,6 +1,7 @@
+ #include "compiler.hpp"
+ #include "ggml-metalium-internal.hpp"
+ #include "embedding.hpp"
++#include "decode_matmul.hpp"
+ #include "ggml.h"
+ 
+ #include <algorithm>
+@@ -2171,6 +2172,13 @@ bool LinearLowering::apply(ggml_backend_metalium_context * ctx, const Site & sit
+         bias = std::make_shared<tt::tt_metal::Tensor>(ttnn::typecast(*bias, b->dtype()));
+     }
+ 
++    // Decode: DRAM-sharded matmul, then the bias as a broadcast add.
++    if (auto ds = ttggml::try_decode_matmul(site.weight, *a, *b, std::nullopt, meta->memory_config,
++                                            make_compute_kernel_config(b->device()))) {
++        ggml_metalium_store_tensor(meta, ttnn::add(*ds, *bias));
++        return true;
++    }
++
+     auto out = ttnn::operations::matmul::linear(
+         *b, *a,
+         /* bias                   = */ *bias,
+@@ -2836,6 +2844,9 @@ bool ActLowering::apply(ggml_backend_metalium_context * ctx, const Site & site)
+             *b, *a, *bias, /*transpose_a*/ false, /*transpose_b*/ true,
+             meta->memory_config, std::nullopt, std::nullopt, /*activation*/ act,
+             make_compute_kernel_config(b->device()));
++    } else if (auto ds = ttggml::try_decode_matmul(site.weight, *a, *b, act, meta->memory_config,
++                                                   make_compute_kernel_config(b->device()))) {
++        out = std::move(*ds);
+     } else {
+         out = ttnn::operations::matmul::matmul(
+             *b, *a, /*transpose_a*/ false, /*transpose_b*/ true,
+diff --git a/ggml/src/ggml-metalium/decode_matmul.cpp b/ggml/src/ggml-metalium/decode_matmul.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..6f97dcc7c4593984d0b5893d017896643b3744ca
+--- /dev/null
++++ b/ggml/src/ggml-metalium/decode_matmul.cpp
+@@ -0,0 +1,264 @@
++#include "decode_matmul.hpp"
++
++#include "ggml.h"
++#include "ggml-backend.h"
++#include "ggml-backend-impl.h"
++#include "ggml-metalium-internal.hpp"
++
++#include <tt-metalium/work_split.hpp>
++#include <ttnn/operations/core/core.hpp>
++#include <ttnn/operations/copy/typecast/typecast.hpp>
++#include <ttnn/operations/data_movement/concat/concat.hpp>
++#include <ttnn/operations/data_movement/slice/slice.hpp>
++#include <ttnn/operations/data_movement/transpose/transpose.hpp>
++#include <ttnn/types.hpp>
++
++#include <fmt/format.h>
++
++#include <algorithm>
++#include <array>
++#include <cstdio>
++#include <cstdlib>
++#include <exception>
++#include <string>
++
++using tt::tt_metal::BufferType;
++using tt::tt_metal::CoreCoord;
++using tt::tt_metal::CoreRange;
++using tt::tt_metal::CoreRangeSet;
++using tt::tt_metal::DataType;
++using tt::tt_metal::Layout;
++using tt::tt_metal::MemoryConfig;
++using tt::tt_metal::ShardOrientation;
++using tt::tt_metal::ShardSpec;
++using tt::tt_metal::Tensor;
++using tt::tt_metal::TensorMemoryLayout;
++
++namespace ttggml {
++
++namespace {
++
++constexpr uint32_t TILE = 32;
++
++uint32_t env_u32(const char * name, uint32_t def) {
++    const char * v = std::getenv(name);
++    if (v == nullptr || *v == '\0') {
++        return def;
++    }
++    char * end = nullptr;
++    unsigned long r = std::strtoul(v, &end, 10);
++    return (end != v) ? (uint32_t)r : def;
++}
++
++bool verbose() {
++    static const bool v = env_u32("GGML_METALIUM_DRAM_SHARDED_VERBOSE", 0) != 0;
++    return v;
++}
++
++uint32_t tile_bytes(DataType t) {
++    switch (t) {
++        case DataType::BFLOAT16: return 2048;
++        case DataType::BFLOAT8_B: return 1088;
++        case DataType::BFLOAT4_B: return 576;
++        default: return 0;
++    }
++}
++
++uint32_t largest_divisor_leq(uint32_t n, uint32_t cap) {
++    for (uint32_t d = std::min(n, cap); d > 1; --d) {
++        if (n % d == 0) {
++            return d;
++        }
++    }
++    return 1;
++}
++
++uint32_t div_up(uint32_t a, uint32_t b) { return (a + b - 1) / b; }
++
++void build_decode_weight(const Tensor & w, DecodeWeight & out) {
++    auto * device = w.device();
++    const auto shape = w.logical_shape();
++    const uint32_t N = shape[-2];
++    const uint32_t K = shape[-1];
++    const uint32_t Kt = K / TILE;
++    const uint32_t Nt = N / TILE;
++
++    const CoreCoord dram = device->dram_grid_size();
++    const uint32_t banks = dram.x * dram.y;
++    const CoreCoord grid = device->compute_with_storage_grid_size();
++    const uint32_t grid_cores = grid.x * grid.y;
++    const uint32_t ts = tile_bytes(w.dtype());
++
++    // L1 budget per DRAM reader core. in1 is triple buffered: 3 * per_core_N * in0_block_w tiles.
++    const uint32_t max_per_core_n = std::max<uint32_t>(1, env_u32("GGML_METALIUM_DRAM_SHARDED_MAX_N", 24));
++    const uint32_t in1_budget = env_u32("GGML_METALIUM_DRAM_SHARDED_IN1_KB", 768) * 1024;
++
++    const uint32_t chunk_nt_max = max_per_core_n * banks;
++    const uint32_t n_chunks = div_up(Nt, chunk_nt_max);
++    const uint32_t chunk_nt = div_up(Nt, n_chunks);
++
++    // One bf16 transpose source for all chunks (block-float cannot be transposed directly).
++    Tensor wb = w.dtype() == DataType::BFLOAT16 ? w : ttnn::typecast(w, DataType::BFLOAT16);
++
++    const CoreRangeSet dram_grid(CoreRange(CoreCoord{0, 0}, CoreCoord{dram.x - 1, dram.y - 1}));
++
++    out.chunks.clear();
++    out.k_tiles = Kt;
++    out.n = N;
++    for (uint32_t n0 = 0; n0 < Nt; n0 += chunk_nt) {
++        const uint32_t nt = std::min(chunk_nt, Nt - n0);
++        const uint32_t pcn = div_up(nt, banks);
++
++        uint32_t bw = 1;
++        for (uint32_t cand : {8u, 4u, 2u}) {
++            if (Kt % cand == 0 && 3u * pcn * cand * ts <= in1_budget) {
++                bw = cand;
++                break;
++            }
++        }
++        const uint32_t in0_cores = largest_divisor_leq(Kt / bw, grid_cores);
++
++        Tensor wc = wb;
++        if (n_chunks > 1) {
++            std::array<uint32_t, 4> begin{0, 0, n0 * TILE, 0};
++            std::array<uint32_t, 4> end{1, 1, (n0 + nt) * TILE, K};
++            std::array<uint32_t, 4> step{1, 1, 1, 1};
++            wc = ttnn::slice(wb, begin, end, step);
++        }
++        Tensor wt = ttnn::transpose(wc, -2, -1);  // [1, 1, K, nt*32]
++        if (w.dtype() != DataType::BFLOAT16) {
++            wt = ttnn::typecast(wt, w.dtype());
++        }
++        ShardSpec spec(dram_grid, {K, pcn * TILE}, ShardOrientation::ROW_MAJOR);
++        MemoryConfig mc(TensorMemoryLayout::WIDTH_SHARDED, BufferType::DRAM, spec);
++
++        DecodeWeightChunk c;
++        c.weight = std::make_shared<Tensor>(ttnn::to_memory_config(wt, mc));
++        c.n_tiles = nt;
++        c.in0_block_w = bw;
++        c.in0_cores = in0_cores;
++        c.per_core_N = pcn;
++        out.chunks.push_back(std::move(c));
++
++        if (verbose()) {
++            fmt::println(stderr,
++                "metalium: dram-sharded weight [{}x{}] chunk n0={} nt={} banks={} per_core_N={} in0_block_w={} "
++                "in0_cores={}", N, K, n0, nt, banks, pcn, bw, in0_cores);
++        }
++    }
++}
++
++}  // namespace
++
++int decode_matmul_mode() {
++    static const int mode = (int)env_u32("GGML_METALIUM_DRAM_SHARDED_MATMUL", 1);
++    return mode;
++}
++
++std::optional<Tensor> try_decode_matmul(
++        const ggml_tensor * weight_node,
++        const Tensor & w,
++        const Tensor & x,
++        const std::optional<const ttnn::Activation> & activation,
++        const std::optional<MemoryConfig> & out_mem,
++        const ttnn::DeviceComputeKernelConfig & compute_config) {
++    const int mode = decode_matmul_mode();
++    if (mode == 0 || weight_node == nullptr) {
++        return std::nullopt;
++    }
++
++    // Only leaf weights that nothing writes between uploads: the cache is keyed on the upload.
++    if (weight_node->view_src != nullptr || weight_node->op != GGML_OP_NONE || weight_node->extra == nullptr) {
++        return std::nullopt;
++    }
++    if (mode == 1 && (weight_node->buffer == nullptr ||
++                      ggml_backend_buffer_get_usage(weight_node->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS)) {
++        return std::nullopt;
++    }
++    auto * meta = (ggml_tensor_extra_metalium *)weight_node->extra;
++    if (meta->is_row_folded() || meta->tensor == nullptr || meta->tensor.get() != &w) {
++        return std::nullopt;
++    }
++
++    // Shapes: weight [1, 1, N, K], input [1, 1, M <= 32, K], all tile aligned.
++    if (w.storage_type() != tt::tt_metal::StorageType::DEVICE || x.storage_type() != tt::tt_metal::StorageType::DEVICE ||
++        w.layout() != Layout::TILE || x.layout() != Layout::TILE || tile_bytes(w.dtype()) == 0 ||
++        x.dtype() != DataType::BFLOAT16 || w.memory_config().is_sharded() || x.memory_config().is_sharded()) {
++        return std::nullopt;
++    }
++    const auto ws = w.logical_shape();
++    const auto xs = x.logical_shape();
++    if (ws.rank() != 4 || xs.rank() != 4 || ws[0] != 1 || ws[1] != 1 || xs[0] != 1 || xs[1] != 1) {
++        return std::nullopt;
++    }
++    const uint32_t N = ws[2];
++    const uint32_t K = ws[3];
++    if (xs[3] != K || xs[2] == 0 || xs[2] > TILE || K % TILE != 0 || N % TILE != 0) {
++        return std::nullopt;
++    }
++    const auto arch = w.device()->arch();
++    if (arch != tt::ARCH::BLACKHOLE && arch != tt::ARCH::WORMHOLE_B0) {
++        return std::nullopt;
++    }
++
++    if (meta->decode_weight_failed) {
++        return std::nullopt;
++    }
++    try {
++        if (meta->decode_weight == nullptr || meta->decode_weight->source != meta->tensor.get()) {
++            auto dw = std::make_shared<DecodeWeight>();
++            build_decode_weight(w, *dw);
++            dw->source = meta->tensor.get();
++            meta->decode_weight = std::move(dw);
++        }
++        const DecodeWeight & dw = *meta->decode_weight;
++
++        auto * device = x.device();
++        const CoreCoord grid = device->compute_with_storage_grid_size();
++        const auto fused = ttnn::operations::matmul::get_fused_activation(activation);
++        const MemoryConfig final_mem = out_mem.value_or(ttnn::DRAM_MEMORY_CONFIG);
++        const MemoryConfig sharded_out(TensorMemoryLayout::WIDTH_SHARDED, BufferType::L1);
++
++        std::vector<Tensor> outs;
++        outs.reserve(dw.chunks.size());
++        uint32_t last_in0_cores = 0;
++        std::optional<Tensor> xsharded;
++        for (const auto & c : dw.chunks) {
++            if (!xsharded || c.in0_cores != last_in0_cores) {
++                const CoreRangeSet cores = tt::tt_metal::num_cores_to_corerangeset(c.in0_cores, grid, true);
++                ShardSpec spec(cores, {TILE, (dw.k_tiles / c.in0_cores) * TILE}, ShardOrientation::ROW_MAJOR);
++                xsharded = ttnn::to_memory_config(x, MemoryConfig(TensorMemoryLayout::WIDTH_SHARDED, BufferType::L1, spec));
++                last_in0_cores = c.in0_cores;
++            }
++            ttnn::operations::matmul::MatmulMultiCoreReuseMultiCastDRAMShardedProgramConfig pc{
++                .in0_block_w = c.in0_block_w,
++                .per_core_M = 1,
++                .per_core_N = c.per_core_N,
++                .fused_activation = fused,
++            };
++            Tensor o = ttnn::operations::matmul::matmul(
++                *xsharded, *c.weight,
++                /* transpose_a           = */ false,
++                /* transpose_b           = */ false,
++                /* memory_config         = */ sharded_out,
++                /* dtype                 = */ std::nullopt,
++                /* program_config        = */ pc,
++                /* activation            = */ std::nullopt,
++                /* compute_kernel_config = */ compute_config);
++            outs.push_back(ttnn::to_memory_config(o, final_mem));
++        }
++        if (outs.size() == 1) {
++            return std::move(outs[0]);
++        }
++        return ttnn::concat(outs, 3, final_mem);
++    } catch (const std::exception & e) {
++        // TTNN validation rejected this weight; keep the interleaved path for it from now on.
++        fmt::println(stderr, "metalium: DRAM-sharded decode matmul disabled for '{}' [{}x{}]: {}",
++            weight_node->name, N, K, e.what());
++        meta->decode_weight.reset();
++        meta->decode_weight_failed = true;
++        return std::nullopt;
++    }
++}
++
++}  // namespace ttggml
+diff --git a/ggml/src/ggml-metalium/decode_matmul.hpp b/ggml/src/ggml-metalium/decode_matmul.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..3a594955222e1c09544d6bcc0ef74e48447d087d
+--- /dev/null
++++ b/ggml/src/ggml-metalium/decode_matmul.hpp
+@@ -0,0 +1,58 @@
++#pragma once
++
++// Bandwidth-bound decode GEMM (M <= 32 rows) against a DRAM width-sharded copy of the weight.
++//
++// The default TTNN matmul reads an interleaved weight, where every core pulls pages from every
++// DRAM bank and the banks see a scattered access pattern. At decode the GEMM is a pure weight
++// stream, so that costs roughly half of the Blackhole DRAM bandwidth. The DRAM-sharded program
++// pins one reader core next to each bank and streams that bank's slice of N sequentially, which
++// is what tt-transformers does for decode.
++//
++// The sharded copy is [K, N] (pre-transposed, the DRAM-sharded program has no transpose_b) and is
++// built once per weight on first decode use, then cached on the weight's extra. Too-wide outputs
++// (lm_head) are split into N chunks so each reader's circular buffers fit in L1.
++
++#include <memory>
++#include <optional>
++#include <vector>
++
++#include <ttnn/tensor/tensor.hpp>
++#include <ttnn/operations/matmul/matmul.hpp>
++
++struct ggml_tensor;
++
++namespace ttggml {
++
++struct DecodeWeightChunk {
++    std::shared_ptr<tt::tt_metal::Tensor> weight;   // [1, 1, K, n_chunk], DRAM WIDTH_SHARDED
++    uint32_t n_tiles = 0;                          // chunk width in tiles
++    uint32_t in0_block_w = 0;
++    uint32_t in0_cores = 0;                        // activation is width-sharded over this many cores
++    uint32_t per_core_N = 0;
++};
++
++struct DecodeWeight {
++    std::vector<DecodeWeightChunk> chunks;
++    uint32_t k_tiles = 0;
++    uint32_t n = 0;
++    // The source tensor the copy was built from. If the weight is re-uploaded the extra's tensor
++    // pointer changes and the copy is rebuilt.
++    const tt::tt_metal::Tensor* source = nullptr;
++};
++
++// Mode from GGML_METALIUM_DRAM_SHARDED_MATMUL: 0 = off, 1 = model weights only (default),
++// 2 = any leaf src0 (lets test-backend-ops exercise the path).
++int decode_matmul_mode();
++
++// Returns the result in out_mem (DRAM interleaved if unset) or nullopt when the shape/placement
++// is not eligible, in which case the caller uses the regular interleaved matmul.
++// weight_node is ggml's src0 (the [N, K] weight), w its realized tensor, x the [.., M, K] input.
++std::optional<tt::tt_metal::Tensor> try_decode_matmul(
++    const ggml_tensor * weight_node,
++    const tt::tt_metal::Tensor & w,
++    const tt::tt_metal::Tensor & x,
++    const std::optional<const ttnn::Activation> & activation,
++    const std::optional<tt::tt_metal::MemoryConfig> & out_mem,
++    const ttnn::DeviceComputeKernelConfig & compute_config);
++
++}  // namespace ttggml
+diff --git a/ggml/src/ggml-metalium/ggml-metalium-internal.hpp b/ggml/src/ggml-metalium/ggml-metalium-internal.hpp
+index 73fb74ec719bb4d0e01e6db068d2ee4ea7ebec0d..5ec0a41df0f43e042ef575dc714fb8320c62b2f4 100644
+--- a/ggml/src/ggml-metalium/ggml-metalium-internal.hpp
++++ b/ggml/src/ggml-metalium/ggml-metalium-internal.hpp
+@@ -18,6 +18,8 @@ class MetaliumGraphCompiler;
+ struct MetaliumBackendRuntime;
+ 
+ // Per ggml-tensor device state, hung off ggml_tensor::extra.
++namespace ttggml { struct DecodeWeight; }
++
+ struct ggml_tensor_extra_metalium {
+     std::shared_ptr<tt::tt_metal::Tensor> tensor;
+ 
+@@ -28,6 +30,11 @@ struct ggml_tensor_extra_metalium {
+ 
+     std::optional<tt::tt_metal::MemoryConfig> memory_config;
+ 
++    // DRAM width-sharded [K, N] copy of a weight for decode matmuls (see decode_matmul.hpp).
++    // Built lazily on first use; dropped when the weight is re-uploaded.
++    std::shared_ptr<ttggml::DecodeWeight> decode_weight;
++    bool decode_weight_failed = false;
++
+     bool is_row_folded() const { return row_folded != nullptr; }
+ };
+ 
+diff --git a/ggml/src/ggml-metalium/ggml-metalium.cpp b/ggml/src/ggml-metalium/ggml-metalium.cpp
+index 5970808c863cf5977e141b0a4cdebd3aa1966f57..47c10a81b4f87395e5ff93e5e0d870b85511aac2 100644
+--- a/ggml/src/ggml-metalium/ggml-metalium.cpp
++++ b/ggml/src/ggml-metalium/ggml-metalium.cpp
+@@ -97,6 +97,7 @@
+ #include "wkv7.hpp"
+ #include "slice_write_folded.hpp"
+ #include "set_rows_tiled.hpp"
++#include "decode_matmul.hpp"
+ 
+ extern void metalium_register_all_kernel();
+ 
+@@ -1352,6 +1353,12 @@ static void ggml_backend_metalium_mul_mat(ggml_backend_metalium_context * ctx, s
+         auto &a = *ap;
+         auto &b = *bp;
+ 
++        if(auto out = ttggml::try_decode_matmul(src0, a, b, std::nullopt, dst_meta->memory_config,
++                                                make_compute_kernel_config(a.device()))) {
++            ggml_metalium_store_tensor(dst_meta, std::move(*out));
++            return;
++        }
++
+         ggml_metalium_store_tensor(dst_meta, ttnn::operations::matmul::matmul(
+             b, a,
+             /* transpose_a            = */ false,
+@@ -3155,6 +3162,9 @@ static void ggml_backend_metalium_buffer_set_tensor(ggml_backend_buffer_t buffer
+     GGML_ASSERT(t.dtype() == final_type);
+     GGML_ASSERT(ggml_tt_tensors_shape_equal(tensor, t));
+     GGML_ASSERT(t.layout() == (tilize ? tt::tt_metal::Layout::TILE : tt::tt_metal::Layout::ROW_MAJOR));
++    // New contents: any decode copy of the old weight is stale.
++    meta->decode_weight.reset();
++    meta->decode_weight_failed = false;
+     ggml_metalium_store_tensor(meta, std::move(t));
+ }
+ 
